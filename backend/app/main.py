@@ -309,6 +309,49 @@ def channel_demo(data:DemoIn,user:User=Depends(current_user),_:bool=Depends(csrf
 @app.get("/api/certificates/root")
 def download_root(): return FileResponse(AUTH["root_cert"],filename="edusecure-root-ca.pem",media_type="application/x-pem-file")
 
+class SimulatorIn(BaseModel):
+    layer: int = Field(ge=1, le=6)
+    operation: str = "run"
+    text: str = Field(default="", max_length=4096)
+    key: str | None = Field(default=None, max_length=128)
+    nonce: str | None = Field(default=None, max_length=64)
+    ciphertext: str | None = Field(default=None, max_length=12000)
+
+@app.post("/api/simulator/run")
+def simulator_run(data: SimulatorIn, request: Request, user: User=Depends(current_user), _: bool=Depends(csrf)):
+    raw=data.text.encode()
+    if data.layer != 1 and not (data.layer == 6 and data.operation == "decrypt") and not raw: raise HTTPException(400,"Enter sample text to run this simulation")
+    if data.layer == 1:
+        return {"transport_active":request.url.scheme=="https","message":"TLS protects browser-to-server traffic; JavaScript cannot inspect TLS records or session keys.","certificate":security_status(request)["server_certificate"]}
+    if data.layer == 2:
+        session=establish_channel(AUTH["issuer_key"],AUTH["issuer_cert"].read_bytes(),AUTH["root_cert"].read_bytes())
+        record=session["client"].encrypt(raw); recovered=session["server"].decrypt(record)
+        return {"sequence":record.sequence,"ciphertext":b64e(record.ciphertext),"nonce":b64e(record.nonce),"client_public":b64e(session["client_public"]),"server_public":b64e(session["server_public"]),"signature_verified":True,"shared_match":session["shared_match"],"recovered":recovered.decode("utf-8"),"note":"Independent educational channel; TLS remains the transport security layer."}
+    if data.layer == 3:
+        salt, verifier=password_hash(data.text)
+        return {"salt":b64e(salt),"verifier":b64e(verifier),"iterations":PBKDF2_ITERATIONS,"verified":password_verify(data.text,salt,verifier),"recoverable":False}
+    if data.layer == 4:
+        secret=os.urandom(32); ts=int(time.time()); signature=sign_webhook(secret,ts,raw)
+        return {"timestamp":ts,"signature":signature,"original_valid":verify_webhook(secret,ts,raw,signature),"tampered_valid":verify_webhook(secret,ts,raw+b"!",signature),"payload":data.text}
+    if data.layer == 5:
+        try: document=json.loads(data.text)
+        except json.JSONDecodeError: document={"text":data.text}
+        canonical=canonical_json(document); key=ecdsa_generate(); signature=ecdsa_sign(key,canonical)
+        return {"canonical":canonical.decode(),"digest":sha256(canonical),"signature":b64e(signature),"valid":ecdsa_verify(key.public_key(),canonical,signature),"tampered_valid":ecdsa_verify(key.public_key(),canonical+b"!",signature),"certificate_note":"Disposable in-memory signing key; no real credential or issuer key is used."}
+    if data.layer == 6:
+        if data.operation == "encrypt":
+            key=os.urandom(32); nonce,cipher=aes_encrypt(key,raw); wrapped=rsa_wrap(AUTH["wrap_key"].public_key(),key)
+            return {"key":b64e(key),"nonce":b64e(nonce),"ciphertext":b64e(cipher),"digest":sha256(raw),"wrapped_key":b64e(wrapped),"algorithm":"AES-256-GCM / RSA-3072-OAEP / SHA-256"}
+        if data.operation == "decrypt":
+            try:
+                key=b64d(data.key or ""); nonce=b64d(data.nonce or ""); cipher=b64d(data.ciphertext or "")
+                if len(key)!=32 or len(nonce)!=12: raise ValueError()
+                recovered=aes_decrypt(key,nonce,cipher)
+                return {"plaintext":recovered.decode("utf-8"),"digest":sha256(recovered),"authenticated":True}
+            except Exception as exc: raise HTTPException(400,"Decryption failed: invalid key, nonce, ciphertext, or authentication tag") from exc
+        raise HTTPException(400,"Unsupported data-at-rest operation")
+    raise HTTPException(400,"Unsupported layer")
+
 @app.get("/",response_class=HTMLResponse)
 def root():
     index=Path(__file__).resolve().parents[2]/"frontend"/"dist"/"index.html"
